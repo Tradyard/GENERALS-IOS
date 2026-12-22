@@ -52,6 +52,7 @@
 #include "StdDevice/Common/StdLocalFileSystem.h"
 #include "StdDevice/Common/StdBIGFileSystem.h"
 #include "Common/GlobalData.h"
+#include "Common/FramePacer.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <cstdio>
@@ -162,13 +163,8 @@ static bool SDLCALL iosLifecycleWatcher(void *userdata, SDL_Event *event)
 //   3 finger tap          -> middle button click (reset camera pitch, angle, and zoom) + haptic
 // ---------------------------------------------------------------------------
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
-#if defined(__has_include)
-#if __has_include(<objc/runtime.h>) && __has_include(<objc/message.h>)
-#include <objc/runtime.h>
-#include <objc/message.h>
-#define HAS_OBJC_RUNTIME 1
-#endif
-#endif
+// The Objective-C runtime headers are not included: their BOOL typedef (bool) clashes with
+// the Win32 compatibility BOOL (int). The three entry points needed are declared by hand.
 
 #ifndef HAS_OBJC_RUNTIME
 typedef void* id;

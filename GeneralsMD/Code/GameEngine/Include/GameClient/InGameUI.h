@@ -598,6 +598,7 @@ private:
 	void drawSystemTime(Int &x, Int &y);
 	void drawGameTime();
 	void drawPlayerInfoList();
+public: // called from the SDL3 touch layer
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
 	void drawMobileActionDock();
 	Bool handleMobileActionDockTouch(Int screenX, Int screenY, Bool isDown);
@@ -605,6 +606,7 @@ private:
 	void drawMobileActionDock() {}
 	Bool handleMobileActionDockTouch(Int, Int, Bool) { return FALSE; }
 #endif
+private:
 
 
 public:
