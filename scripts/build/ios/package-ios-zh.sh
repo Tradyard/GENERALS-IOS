@@ -83,7 +83,9 @@ if [[ "${UNSIGNED_MODE}" == "1" ]]; then
         CODE_SIGNING_ALLOWED=NO \
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \
-        build | tail -3
+        EXCLUDED_SOURCE_FILE_NAMES="Assets.xcassets" \
+        ASSETCATALOG_COMPILER_APPICON_NAME="" \
+        build | tail -40
 else
     echo "==> Building provisioning shell app"
     XCODE_TEAM_ARG=()
@@ -254,6 +256,19 @@ if [[ -f "${ICON_SRC}" ]] && command -v sips &>/dev/null; then
     sips -z 152 152 "${ICON_SRC}" --out "${APP}/AppIcon76x76@2x.png"  >/dev/null 2>&1 || true
     sips -z 167 167 "${ICON_SRC}" --out "${APP}/AppIcon83.5x83.5@2x.png" >/dev/null 2>&1 || true
     echo "    icon PNG fallbacks added"
+fi
+
+# The unsigned build skips the asset catalog (actool needs a simulator runtime that hosted
+# CI runners do not always carry), so declare the loose icon PNGs in Info.plist by hand.
+if [[ "${UNSIGNED_MODE}" == "1" && -f "${APP}/AppIcon60x60@2x.png" ]]; then
+    PB=/usr/libexec/PlistBuddy
+    "${PB}" -c "Delete :CFBundleIcons" "${APP}/Info.plist" 2>/dev/null || true
+    "${PB}" -c "Add :CFBundleIcons dict" \
+            -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" \
+            -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" \
+            -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" \
+            "${APP}/Info.plist" || true
+    echo "    icon declared in Info.plist"
 fi
 
 # Point the executable's rpath at the embedded frameworks
