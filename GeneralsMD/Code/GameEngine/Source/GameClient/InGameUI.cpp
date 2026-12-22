@@ -6505,6 +6505,12 @@ namespace {
 	};
 	static const int s_numDockButtons = 10;
 	static DisplayString *s_dockStrings[s_numDockButtons] = { nullptr };
+
+	inline Real getMobileDockScale()
+	{
+		const Real scale = TheDisplay ? (Real)TheDisplay->getHeight() / 393.0f : 1.0f;
+		return (scale < 1.0f) ? 1.0f : scale;
+	}
 }
 
 void InGameUI::drawMobileActionDock()
@@ -6512,16 +6518,19 @@ void InGameUI::drawMobileActionDock()
 	if (!TheDisplay || !TheWindowManager || !TheDisplayStringManager)
 		return;
 
-	const Int btnW = 44;
-	const Int btnH = 32;
-	const Int spacing = 4;
-	const Int startX = getHudAnchorX() + 4;
-	const Int startY = 110;
+	// Sized in screen points (a phone in landscape is ~393 points tall) so the buttons stay
+	// finger-sized at any render resolution; ten rows fit between the top HUD and the command bar.
+	const Real dockScale = getMobileDockScale();
+	const Int btnW = (Int)(52.0f * dockScale);
+	const Int btnH = (Int)(26.0f * dockScale);
+	const Int spacing = (Int)(3.0f * dockScale);
+	const Int startX = getHudAnchorX() + (Int)(4.0f * dockScale);
+	const Int startY = (Int)(56.0f * dockScale);
 
 	// Lazy initialize display strings
 	if (!s_dockStrings[0])
 	{
-		GameFont *dockFont = TheWindowManager->winFindFont("Arial", 10, TRUE);
+		GameFont *dockFont = TheWindowManager->winFindFont("Arial", (Int)(9.0f * dockScale), TRUE);
 		for (int i = 0; i < s_numDockButtons; ++i)
 		{
 			s_dockStrings[i] = TheDisplayStringManager->newDisplayString();
@@ -6580,11 +6589,14 @@ Bool InGameUI::handleMobileActionDockTouch(Int screenX, Int screenY, Bool isDown
 	if (!TheGameLogic || !TheGameLogic->isInGame() || TheGameLogic->isInShellGame())
 		return FALSE;
 
-	const Int btnW = 44;
-	const Int btnH = 32;
-	const Int spacing = 4;
-	const Int startX = getHudAnchorX() + 4;
-	const Int startY = 110;
+	// Sized in screen points (a phone in landscape is ~393 points tall) so the buttons stay
+	// finger-sized at any render resolution; ten rows fit between the top HUD and the command bar.
+	const Real dockScale = getMobileDockScale();
+	const Int btnW = (Int)(52.0f * dockScale);
+	const Int btnH = (Int)(26.0f * dockScale);
+	const Int spacing = (Int)(3.0f * dockScale);
+	const Int startX = getHudAnchorX() + (Int)(4.0f * dockScale);
+	const Int startY = (Int)(56.0f * dockScale);
 
 	const int activeCount = s_dockExpanded ? s_numDockButtons : 1;
 

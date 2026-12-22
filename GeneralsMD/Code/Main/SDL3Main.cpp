@@ -545,8 +545,17 @@ int main(int argc, char* argv[])
 			int winW = 0, winH = 0;
 			SDL_GetWindowSizeInPixels(TheSDL3Window, &winW, &winH);
 			if (!userSetRes && winW > 0 && winH > 0 && winW > winH) {
+				// Render at no more than 2x point density. A 3x phone panel at native size is
+				// 2.25x the pixels for no visible gain at arm's length, and the extra fill
+				// costs frame rate, heat and battery; the presenter upscales to the drawable.
+				int pointW = 0, pointH = 0;
+				SDL_GetWindowSize(TheSDL3Window, &pointW, &pointH);
 				int xres = winW;
-				const int yres = winH;
+				int yres = winH;
+				if (pointH > 0 && winH > pointH * 2) {
+					yres = pointH * 2;
+					xres = (int)((long long)winW * yres / winH);
+				}
 				xres &= ~1;  // keep it even
 				static char xresVal[16], yresVal[16];
 				static char xresFlag[] = "-xres";

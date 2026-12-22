@@ -37,6 +37,10 @@
 #include "GameClient/GameWindow.h"
 #include "GameClient/GameWindowManager.h"
 #include "GameClient/Gadget.h"
+#include "GameClient/Display.h"
+#include "GameClient/View.h"
+#include "GameClient/InGameUI.h"
+#include "GameLogic/GameLogic.h"
 #include "W3DDevice/GameLogic/W3DGameLogic.h"
 #include "W3DDevice/GameClient/W3DGameClient.h"
 #include "W3DDevice/Common/W3DModuleFactory.h"
@@ -217,7 +221,9 @@ struct TouchState {
 		IDLE,        // no fingers tracked
 		PENDING,     // finger1 down, gesture identity not yet known, nothing sent
 		DRAGGING,    // finger1 drag in progress, LMB held
-		LONGPRESSED, // long-press fired (RMB click sent), swallow until lift
+		LONGPRESSED, // long-press fired: a lift sends the RMB click, a drag starts a selection box
+		PANNING,     // one finger dragging the battlefield: the camera follows the finger
+		LISTSCROLL,  // one finger dragging a list box: emits mouse-wheel steps
 		TWO_FINGER   // two or more fingers tracked
 	};
 
@@ -245,6 +251,8 @@ struct TouchState {
 	Uint64 twoFingerDownTicks = 0;
 	float f1x = 0.0f, f1y = 0.0f, f2x = 0.0f, f2y = 0.0f; // normalized per finger
 	bool threeFingerTapped = false;
+	int surface = 0;                                    // TouchSurface under finger1 when it landed
+	float scrollAnchorY = 0.0f;                         // list scroll: finger Y at the last wheel step
 };
 
 TouchState s_touch;
@@ -299,6 +307,88 @@ void sendSyntheticMouse(SDL3Mouse *mouse, SDL_Window *window, Uint32 type,
 	mouse->addSDLEvent(&ev);
 }
 
+// GeneralsX @feature 22/12/2026 Touch-native camera pan and list scrolling.
+// What finger1 landed on decides what a one-finger drag means:
+//   battlefield -> the camera follows the finger (grab-the-ground pan)
+//   list box    -> the list scrolls (mouse-wheel steps)
+//   other GUI   -> left-button drag (sliders, radar)
+// A selection box is drawn by holding still until the long-press tick, then dragging.
+enum TouchSurface { SURFACE_GUI = 0, SURFACE_WORLD = 1, SURFACE_LIST = 2 };
+
+const float LIST_SCROLL_STEP_PX = 22.0f;     // finger travel per list row
+const float PAN_MAX_WORLD_STEP = 1500.0f;    // reject pick-ray misses
+
+bool isTacticalGameActive()
+{
+	return TheGameLogic && TheTacticalView && TheGameLogic->isInGame() && !TheGameLogic->isInShellGame();
+}
+
+int classifyTouchSurface(float px, float py, int winW, int winH)
+{
+	if (!TheDisplay || !TheWindowManager || winW <= 0 || winH <= 0) {
+		return SURFACE_GUI;
+	}
+	const int sx = (int)(px * (float)TheDisplay->getWidth() / (float)winW);
+	const int sy = (int)(py * (float)TheDisplay->getHeight() / (float)winH);
+	GameWindow *hit = TheWindowManager->getWindowUnderCursor(sx, sy);
+
+	for (GameWindow *w = hit; w; w = w->winGetParent()) {
+		if (BitIsSet(w->winGetStyle(), GWS_SCROLL_LISTBOX)) {
+			return SURFACE_LIST;
+		}
+	}
+	if (!isTacticalGameActive()) {
+		return SURFACE_GUI;
+	}
+	for (GameWindow *w = hit; w; w = w->winGetParent()) {
+		if (!BitIsSet(w->winGetStatus(), WIN_STATUS_SEE_THRU)) {
+			return SURFACE_GUI;
+		}
+	}
+	return SURFACE_WORLD;
+}
+
+// Moves the camera so the ground point that was under (fromX, fromY) sits under
+// (toX, toY). Returns false when nothing was consumed (not in a game, or the
+// finger has not crossed a whole game pixel yet).
+bool panCameraByDrag(float fromX, float fromY, float toX, float toY, int winW, int winH)
+{
+	if (!isTacticalGameActive() || !TheDisplay || winW <= 0 || winH <= 0) {
+		return false;
+	}
+	const float scaleX = (float)TheDisplay->getWidth() / (float)winW;
+	const float scaleY = (float)TheDisplay->getHeight() / (float)winH;
+	ICoord2D from, to;
+	from.x = (Int)(fromX * scaleX);
+	from.y = (Int)(fromY * scaleY);
+	to.x = (Int)(toX * scaleX);
+	to.y = (Int)(toY * scaleY);
+	if (from.x == to.x && from.y == to.y) {
+		return false;
+	}
+
+	Coord3D worldFrom, worldTo;
+	worldFrom.x = worldFrom.y = worldFrom.z = 0.0f;
+	worldTo.x = worldTo.y = worldTo.z = 0.0f;
+	TheTacticalView->screenToTerrain(&from, &worldFrom);
+	TheTacticalView->screenToTerrain(&to, &worldTo);
+
+	const bool fromMissed = (worldFrom.x == 0.0f && worldFrom.y == 0.0f);
+	const bool toMissed = (worldTo.x == 0.0f && worldTo.y == 0.0f);
+	const float dx = worldFrom.x - worldTo.x;
+	const float dy = worldFrom.y - worldTo.y;
+	if (fromMissed || toMissed || SDL_fabsf(dx) > PAN_MAX_WORLD_STEP || SDL_fabsf(dy) > PAN_MAX_WORLD_STEP) {
+		return true; // off-map sample: skip this step but keep tracking the finger
+	}
+
+	Coord3D target = TheTacticalView->getPosition();
+	target.x += dx;
+	target.y += dy;
+	target.z = 0.0f;
+	TheTacticalView->userLookAt(&target);
+	return true;
+}
+
 void initTwoFingerState(int winW, int winH)
 {
 	s_touch.phase = TouchState::TWO_FINGER;
@@ -349,6 +439,7 @@ void handleTouchEvent(SDL3Mouse *mouse, SDL_Window *window, const SDL_Event &eve
 			s_touch.f1y = event.tfinger.y;
 			s_touch.downTicks = SDL_GetTicks();
 			s_touch.threeFingerTapped = false;
+			s_touch.surface = classifyTouchSurface(px, py, winW, winH);
 			// Move cursor to touch point to allow GUI widgets to process hover state
 			sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, px, py);
 		}
@@ -366,6 +457,13 @@ void handleTouchEvent(SDL3Mouse *mouse, SDL_Window *window, const SDL_Event &eve
 			s_touch.f2y = event.tfinger.y;
 			sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_UP,
 			                   s_touch.lastX, s_touch.lastY, SDL_BUTTON_LEFT);
+			initTwoFingerState(winW, winH);
+		}
+		else if (s_touch.phase == TouchState::PANNING) {
+			// Second finger during a one-finger pan: continue as a two-finger gesture (pinch, twist, pan)
+			s_touch.finger2 = event.tfinger.fingerID;
+			s_touch.f2x = event.tfinger.x;
+			s_touch.f2y = event.tfinger.y;
 			initTwoFingerState(winW, winH);
 		}
 		else if (s_touch.phase == TouchState::TWO_FINGER) {
@@ -389,8 +487,17 @@ void handleTouchEvent(SDL3Mouse *mouse, SDL_Window *window, const SDL_Event &eve
 
 		if (s_touch.phase == TouchState::PENDING && event.tfinger.fingerID == s_touch.finger1) {
 			const float moved = SDL_fabsf(px - s_touch.downX) + SDL_fabsf(py - s_touch.downY);
-			if (moved >= TAP_DEAD_ZONE_PX) {
-				// Commit to a drag: anchor LMB at initial touch point for selection boxes
+			if (moved >= TAP_DEAD_ZONE_PX && s_touch.surface == SURFACE_WORLD) {
+				s_touch.panX = s_touch.downX;
+				s_touch.panY = s_touch.downY;
+				s_touch.phase = TouchState::PANNING;
+			}
+			else if (moved >= TAP_DEAD_ZONE_PX && s_touch.surface == SURFACE_LIST) {
+				s_touch.scrollAnchorY = s_touch.downY;
+				s_touch.phase = TouchState::LISTSCROLL;
+			}
+			else if (moved >= TAP_DEAD_ZONE_PX) {
+				// Commit to a drag: anchor LMB at initial touch point (sliders, radar)
 				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, s_touch.downX, s_touch.downY);
 				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_DOWN,
 				                   s_touch.downX, s_touch.downY, SDL_BUTTON_LEFT);
@@ -400,6 +507,34 @@ void handleTouchEvent(SDL3Mouse *mouse, SDL_Window *window, const SDL_Event &eve
 		}
 		else if (s_touch.phase == TouchState::DRAGGING && event.tfinger.fingerID == s_touch.finger1) {
 			sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, px, py);
+		}
+		else if (s_touch.phase == TouchState::PANNING && event.tfinger.fingerID == s_touch.finger1) {
+			if (panCameraByDrag(s_touch.panX, s_touch.panY, px, py, winW, winH)) {
+				s_touch.panX = px;
+				s_touch.panY = py;
+			}
+		}
+		else if (s_touch.phase == TouchState::LISTSCROLL && event.tfinger.fingerID == s_touch.finger1) {
+			// Finger up the screen reveals later rows (wheel down); wheel events stay on the list at the touch-down point
+			while (py - s_touch.scrollAnchorY <= -LIST_SCROLL_STEP_PX) {
+				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_WHEEL, s_touch.downX, s_touch.downY, 0, -1.0f);
+				s_touch.scrollAnchorY -= LIST_SCROLL_STEP_PX;
+			}
+			while (py - s_touch.scrollAnchorY >= LIST_SCROLL_STEP_PX) {
+				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_WHEEL, s_touch.downX, s_touch.downY, 0, 1.0f);
+				s_touch.scrollAnchorY += LIST_SCROLL_STEP_PX;
+			}
+		}
+		else if (s_touch.phase == TouchState::LONGPRESSED && event.tfinger.fingerID == s_touch.finger1) {
+			// Hold, then drag: draw a selection box from where the finger first landed
+			const float moved = SDL_fabsf(px - s_touch.downX) + SDL_fabsf(py - s_touch.downY);
+			if (moved >= TAP_DEAD_ZONE_PX * 2.0f) {
+				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, s_touch.downX, s_touch.downY);
+				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_DOWN,
+				                   s_touch.downX, s_touch.downY, SDL_BUTTON_LEFT);
+				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, px, py);
+				s_touch.phase = TouchState::DRAGGING;
+			}
 		}
 		else if (s_touch.phase == TouchState::TWO_FINGER) {
 			const float cx = (s_touch.f1x + s_touch.f2x) * 0.5f * (float)winW;
@@ -441,13 +576,9 @@ void handleTouchEvent(SDL3Mouse *mouse, SDL_Window *window, const SDL_Event &eve
 					// 3. Check for camera pan (RMB)
 					else if (movedCentroid >= TWO_FINGER_PAN_DEAD_ZONE_PX) {
 						s_touch.subPhase = TouchState::SUB_PAN;
-						// Anchor RMB at the initial touch centroid
-						sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, s_touch.twoFingerDownX, s_touch.twoFingerDownY);
-						sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_DOWN,
-						                   s_touch.twoFingerDownX, s_touch.twoFingerDownY, SDL_BUTTON_RIGHT);
-						sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, cx, cy);
-						s_touch.panX = cx;
-						s_touch.panY = cy;
+						// Direct camera pan from the initial centroid: no mouse button is held
+						s_touch.panX = s_touch.twoFingerDownX;
+						s_touch.panY = s_touch.twoFingerDownY;
 					}
 					break;
 				}
@@ -474,10 +605,11 @@ void handleTouchEvent(SDL3Mouse *mouse, SDL_Window *window, const SDL_Event &eve
 				}
 
 				case TouchState::SUB_PAN: {
-					// Camera pan motion
-					sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, cx, cy);
-					s_touch.panX = cx;
-					s_touch.panY = cy;
+					// Camera pan motion: the ground follows the centroid
+					if (panCameraByDrag(s_touch.panX, s_touch.panY, cx, cy, winW, winH)) {
+						s_touch.panX = cx;
+						s_touch.panY = cy;
+					}
 
 					// Also allow zoom while panning if fingers expand/contract significantly
 					if (s_touch.pinchDist > 1.0f) {
@@ -548,10 +680,7 @@ void handleTouchEvent(SDL3Mouse *mouse, SDL_Window *window, const SDL_Event &eve
 				break;
 			case TouchState::TWO_FINGER: {
 				s_lastTapTicks = 0;
-				if (s_touch.subPhase == TouchState::SUB_PAN) {
-					sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_UP,
-					                   s_touch.panX, s_touch.panY, SDL_BUTTON_RIGHT);
-				} else if (s_touch.subPhase == TouchState::SUB_ROTATE) {
+				if (s_touch.subPhase == TouchState::SUB_ROTATE) {
 					sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_UP,
 					                   s_touch.rotCursorX, s_touch.twoFingerDownY, SDL_BUTTON_MIDDLE);
 				} else if (s_touch.subPhase == TouchState::SUB_PENDING && event.type != SDL_EVENT_FINGER_CANCELED) {
@@ -574,6 +703,21 @@ void handleTouchEvent(SDL3Mouse *mouse, SDL_Window *window, const SDL_Event &eve
 				}
 				break;
 			}
+			case TouchState::LONGPRESSED:
+				// Held still and lifted: right-click (deselect / cancel)
+				s_lastTapTicks = 0;
+				if (event.type != SDL_EVENT_FINGER_CANCELED) {
+					sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, s_touch.downX, s_touch.downY);
+					sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_DOWN,
+					                   s_touch.downX, s_touch.downY, SDL_BUTTON_RIGHT);
+					sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_UP,
+					                   s_touch.downX, s_touch.downY, SDL_BUTTON_RIGHT);
+				}
+				break;
+			case TouchState::PANNING:
+			case TouchState::LISTSCROLL:
+				s_lastTapTicks = 0;
+				break;
 			default:
 				break;
 		}
@@ -591,10 +735,7 @@ void resetTouchState(SDL3Mouse *mouse, SDL_Window *window)
 			sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_UP,
 			                   s_touch.lastX, s_touch.lastY, SDL_BUTTON_LEFT);
 		} else if (s_touch.phase == TouchState::TWO_FINGER) {
-			if (s_touch.subPhase == TouchState::SUB_PAN) {
-				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_UP,
-				                   s_touch.panX, s_touch.panY, SDL_BUTTON_RIGHT);
-			} else if (s_touch.subPhase == TouchState::SUB_ROTATE) {
+			if (s_touch.subPhase == TouchState::SUB_ROTATE) {
 				sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_UP,
 				                   s_touch.rotCursorX, s_touch.twoFingerDownY, SDL_BUTTON_MIDDLE);
 			}
@@ -612,14 +753,11 @@ void updateTouchLongPress(SDL3Mouse *mouse, SDL_Window *window)
 {
 	if (s_touch.phase == TouchState::PENDING &&
 	    (SDL_GetTicks() - s_touch.downTicks) >= LONG_PRESS_MS) {
-		// No LMB was sent yet (deferred), so this is a pure right-click.
-		sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_MOTION, s_touch.downX, s_touch.downY);
-		sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_DOWN,
-		                   s_touch.downX, s_touch.downY, SDL_BUTTON_RIGHT);
-		sendSyntheticMouse(mouse, window, SDL_EVENT_MOUSE_BUTTON_UP,
-		                   s_touch.downX, s_touch.downY, SDL_BUTTON_RIGHT);
+		// Arm the long-press: lifting sends the right-click, dragging starts a selection box.
+		(void)mouse;
+		(void)window;
 		s_touch.phase = TouchState::LONGPRESSED;
-		triggerHapticFeedback(1); // Medium impact on right-click / deselect
+		triggerHapticFeedback(1); // Medium impact: long-press armed
 	}
 }
 
