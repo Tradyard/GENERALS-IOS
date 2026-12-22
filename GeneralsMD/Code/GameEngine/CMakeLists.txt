@@ -1183,6 +1183,11 @@ target_link_libraries(z_gameengine PUBLIC
     d3d8lib  # Ensure DirectX8 headers available (Windows SDK or DXVK)
 )
 
+# InGameUI.cpp queries the SDL window safe area on iOS, so it needs the SDL3 headers.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND TARGET sdl3lib)
+    target_link_libraries(z_gameengine PRIVATE sdl3lib)
+endif()
+
 target_precompile_headers(z_gameengine PRIVATE
     [["Utility/CppMacros.h"]] # Must be first, to be removed when abandoning VC6
     Include/Precompiled/PreRTS.h
